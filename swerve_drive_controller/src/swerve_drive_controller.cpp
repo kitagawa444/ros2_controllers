@@ -13,6 +13,7 @@
 
 #include "swerve_drive_controller/swerve_drive_controller.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <queue>
@@ -314,6 +315,18 @@ CallbackReturn SwerveController::on_activate(const rclcpp_lifecycle::State &)
 
   is_halted_ = false;
   subscriber_is_active_ = true;
+
+  // Initialize steering profiles to current positions
+  for (std::size_t i = 0; i < 4; ++i)
+  {
+    double current_angle = previous_steering_angles_[i];
+    steering_profiles_[i] = SteeringProfile{};
+    steering_profiles_[i].target = current_angle;
+    steering_profiles_[i].start = current_angle;
+    steering_profiles_[i].active = false;
+    previous_steering_targets_[i] = current_angle;
+  }
+
   RCLCPP_INFO(logger, "Subscriber and publisher are now active.");
   return CallbackReturn::SUCCESS;
 }
@@ -441,6 +454,20 @@ controller_interface::return_type SwerveController::update_and_write_commands(
     wheel_command[i].drive_angular_velocity *= velocity_scale;
   }
 
+  // Reload params in case steering profile params changed at runtime
+  if (param_listener_->is_old(params_))
+  {
+    params_ = param_listener_->get_params();
+  }
+  const double steer_max_vel = params_.steering_profile_max_velocity;
+  const double steer_max_acc = params_.steering_profile_max_acceleration;
+  const bool profiling_enabled = (steer_max_vel > 0.0 && steer_max_acc > 0.0);
+
+  // Compute dt for profile advancement
+  const auto update_dt = time - previous_update_timestamp_;
+  previous_update_timestamp_ = time;
+  const double dt = update_dt.seconds();
+
   for (std::size_t i = 0; i < 4; i++)
   {
     if (!axle_handles_[i].has_value() || !wheel_handles_[i].has_value())
@@ -453,20 +480,62 @@ controller_interface::return_type SwerveController::update_and_write_commands(
     const bool is_stop = (std::fabs(linear_x_cmd) < EPS) && (std::fabs(linear_y_cmd) < EPS) &&
                          (std::fabs(angular_cmd) < EPS);
 
+    double desired_angle;
     if (is_stop)
     {
-      axle_handles_[i]->set_position(previous_steering_angles_[i]);
+      desired_angle = previous_steering_angles_[i];
     }
     else
     {
-      axle_handles_[i]->set_position(wheel_command[i].steering_angle);
+      desired_angle = wheel_command[i].steering_angle;
       previous_steering_angles_[i] = wheel_command[i].steering_angle;
     }
+
+    // Clamp steering angles to configured limits
+    if (i < 2)  // front_left (0) and front_right (1)
+    {
+      desired_angle = std::clamp(
+        desired_angle, params_.front_steering_min_angle, params_.front_steering_max_angle);
+    }
+    else  // rear_left (2) and rear_right (3)
+    {
+      desired_angle = std::clamp(
+        desired_angle, params_.rear_steering_min_angle, params_.rear_steering_max_angle);
+    }
+    previous_steering_angles_[i] = desired_angle;
+
+    // Apply trapezoidal profile to smooth the steering transition
+    if (profiling_enabled)
+    {
+      // Replan if the target changed
+      constexpr double TARGET_CHANGE_THRESHOLD = 1e-4;  // ~0.006 deg
+      if (std::abs(desired_angle - previous_steering_targets_[i]) > TARGET_CHANGE_THRESHOLD)
+      {
+        double current_pos = axle_handles_[i]->get_feedback();
+        steering_profiles_[i].replan(current_pos, desired_angle, steer_max_vel, steer_max_acc);
+        previous_steering_targets_[i] = desired_angle;
+      }
+
+      double profiled_angle = steering_profiles_[i].advance(dt);
+      if (i < 2)  // clamp front wheels
+      {
+        profiled_angle = std::clamp(
+          profiled_angle, params_.front_steering_min_angle, params_.front_steering_max_angle);
+      }
+      else  // clamp rear wheels
+      {
+        profiled_angle = std::clamp(
+          profiled_angle, params_.rear_steering_min_angle, params_.rear_steering_max_angle);
+      }
+      axle_handles_[i]->set_position(profiled_angle);
+    }
+    else
+    {
+      axle_handles_[i]->set_position(desired_angle);
+    }
+
     wheel_handles_[i]->set_velocity(wheel_command[i].drive_angular_velocity);
   }
-
-  const auto update_dt = time - previous_update_timestamp_;
-  previous_update_timestamp_ = time;
 
   std::array<double, 4> velocity_array{};
   std::array<double, 4> steering_angle_array{};

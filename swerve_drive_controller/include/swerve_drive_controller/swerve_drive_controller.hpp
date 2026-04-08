@@ -51,6 +51,98 @@ enum class WheelAxleIndex : std::size_t
 
 using CallbackReturn = controller_interface::CallbackReturn;
 
+/// Trapezoidal velocity profile for smooth steering angle transitions.
+/// Each axle gets its own instance, recomputed whenever the target angle changes.
+struct SteeringProfile
+{
+  double start{0.0};
+  double target{0.0};
+  double sign{1.0};
+  double dist{0.0};
+  double v_max{0.0};
+  double a_max{0.0};
+  double t_accel{0.0};
+  double t_cruise{0.0};
+  double t_decel{0.0};
+  double t_total{0.0};
+  double elapsed{0.0};
+  bool active{false};
+
+  /// Replan the profile from current position to new target.
+  void replan(double current_pos, double new_target, double max_vel, double max_acc)
+  {
+    start = current_pos;
+    target = new_target;
+    dist = std::abs(target - start);
+    sign = (target >= start) ? 1.0 : -1.0;
+    v_max = max_vel;
+    a_max = max_acc;
+    elapsed = 0.0;
+
+    if (dist < 1e-6 || max_vel <= 0.0 || max_acc <= 0.0)
+    {
+      t_accel = t_cruise = t_decel = t_total = 0.0;
+      active = false;
+      return;
+    }
+
+    double t_acc_full = v_max / a_max;
+    double d_acc = 0.5 * a_max * t_acc_full * t_acc_full;
+
+    if (2.0 * d_acc >= dist)
+    {
+      // Triangular profile
+      t_accel = std::sqrt(dist / a_max);
+      t_cruise = 0.0;
+      t_decel = t_accel;
+      v_max = a_max * t_accel;
+    }
+    else
+    {
+      // Trapezoidal profile
+      t_accel = t_acc_full;
+      t_decel = t_acc_full;
+      t_cruise = (dist - 2.0 * d_acc) / v_max;
+    }
+    t_total = t_accel + t_cruise + t_decel;
+    active = true;
+  }
+
+  /// Advance the profile by dt seconds and return the interpolated position.
+  double advance(double dt)
+  {
+    if (!active)
+    {
+      return target;
+    }
+    elapsed += dt;
+    if (elapsed >= t_total)
+    {
+      active = false;
+      return target;
+    }
+
+    double pos_local;
+    double t = elapsed;
+    if (t < t_accel)
+    {
+      pos_local = 0.5 * a_max * t * t;
+    }
+    else if (t < t_accel + t_cruise)
+    {
+      double dt2 = t - t_accel;
+      pos_local = 0.5 * a_max * t_accel * t_accel + v_max * dt2;
+    }
+    else
+    {
+      double dt2 = t - t_accel - t_cruise;
+      pos_local = 0.5 * a_max * t_accel * t_accel + v_max * t_cruise +
+                  v_max * dt2 - 0.5 * a_max * dt2 * dt2;
+    }
+    return start + sign * pos_local;
+  }
+};
+
 class Wheel
 {
 public:
@@ -197,6 +289,11 @@ protected:
 
   const double EPS = 1e-6;
   std::array<double, 4> previous_steering_angles_{};
+
+  // Per-axle trapezoidal steering profiles
+  std::array<SteeringProfile, 4> steering_profiles_{};
+  // Cached previous steering targets to detect when a replan is needed
+  std::array<double, 4> previous_steering_targets_{};
 
   std::shared_ptr<ParamListener> param_listener_;
   Params params_;

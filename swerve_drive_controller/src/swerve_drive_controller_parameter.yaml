@@ -156,6 +156,42 @@ swerve_drive_controller:
     },
     read_only: true
   }
+  steering_profile_max_velocity: {
+    type: double,
+    default_value: 1.5,
+    description: "Maximum angular velocity [rad/s] for the trapezoidal steering profile. Controls how fast steering angles change. Set to 0 to disable profiling (instant commands).",
+    read_only: false
+  }
+  steering_profile_max_acceleration: {
+    type: double,
+    default_value: 6.0,
+    description: "Maximum angular acceleration [rad/s^2] for the trapezoidal steering profile. Controls smoothness of steering angle transitions.",
+    read_only: false
+  }
+  front_steering_min_angle: {
+    type: double,
+    default_value: -1.5707963267948966,
+    description: "Minimum steering angle [rad] for front wheels. Default is -pi/2. Set to -pi to disable.",
+    read_only: false
+  }
+  front_steering_max_angle: {
+    type: double,
+    default_value: 1.5707963267948966,
+    description: "Maximum steering angle [rad] for front wheels. Default is pi/2. Set to pi to disable.",
+    read_only: false
+  }
+  rear_steering_min_angle: {
+    type: double,
+    default_value: -3.14159265358979,
+    description: "Minimum steering angle [rad] for rear wheels. Default is -pi (no limit). Set to -pi/2 to constrain.",
+    read_only: false
+  }
+  rear_steering_max_angle: {
+    type: double,
+    default_value: 3.14159265358979,
+    description: "Maximum steering angle [rad] for rear wheels. Default is pi (no limit). Set to pi/2 to constrain.",
+    read_only: false
+  }
   pose_covariance_diagonal: {
     type: double_array,
     default_value: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
