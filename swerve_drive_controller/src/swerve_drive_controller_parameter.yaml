@@ -192,6 +192,12 @@ swerve_drive_controller:
     description: "Maximum steering angle [rad] for rear wheels. Default is pi (no limit). Set to pi/2 to constrain.",
     read_only: false
   }
+  steering_angle_tolerance: {
+    type: double,
+    default_value: 0.15,
+    description: "Steering angle tolerance [rad] for wheel velocity suppression. Wheel velocity is zero when steering error exceeds this value, and linearly ramps up within this range. Default is ~8.6 degrees (0.15 rad). Set to 0 to disable.",
+    read_only: false
+  }
   pose_covariance_diagonal: {
     type: double_array,
     default_value: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],

@@ -309,8 +309,16 @@ CallbackReturn SwerveController::on_activate(const rclcpp_lifecycle::State &)
       RCLCPP_ERROR(logger, "ERROR IN FETCHING axle handle for: %s", axle_joint_names[i].c_str());
       return CallbackReturn::ERROR;
     }
-    axle_handles_[i]->set_position(0.0);
-    previous_steering_angles_[i] = axle_handles_[i]->get_feedback();
+    // Hold the current (normalized) position — do NOT jump to 0.0.
+    // A blind set_position(0.0) can cause a large unwanted rotation if the
+    // motor is not already at 0, and it conflicts with the first update cycle
+    // which tries to restore the feedback angle (two competing targets → instability).
+    double current = angles::normalize_angle(axle_handles_[i]->get_feedback());
+    axle_handles_[i]->set_position(current);
+    previous_steering_angles_[i] = current;
+    RCLCPP_INFO(
+      logger, "Axle [%s] activated at %.4f rad (%.1f deg)",
+      axle_joint_names[i].c_str(), current, current * 180.0 / M_PI);
   }
 
   is_halted_ = false;
@@ -398,7 +406,9 @@ controller_interface::return_type SwerveController::update_and_write_commands(
   {
     if (axle_handles_[i].has_value())
     {
-      current_steering_angles[i] = axle_handles_[i]->get_feedback();
+      // Normalize to [-π, π] so that multi-turn motor positions
+      // (e.g. 5.0 rad ≈ −1.28 rad) are handled correctly.
+      current_steering_angles[i] = angles::normalize_angle(axle_handles_[i]->get_feedback());
     }
     else
     {
@@ -406,8 +416,60 @@ controller_interface::return_type SwerveController::update_and_write_commands(
     }
   }
 
+  auto original_command = wheel_command;
   wheel_command =
     swerveDriveKinematics_.optimize_wheel_commands(wheel_command, current_steering_angles);
+
+  // Enforce steering limits.
+  // If the (possibly optimized) angle is outside the configured steering range,
+  // try in order:
+  //   1) Revert to the pre-optimization angle (handles bad flips, e.g. -45° → 135°)
+  //   2) Flip the angle by π and reverse velocity (handles raw angles just
+  //      outside limits, e.g. -95.7° → 84.3°), picking the option closer to
+  //      the current steering position
+  //   3) Clamp to the nearest limit (last resort)
+  for (std::size_t i = 0; i < 4; ++i)
+  {
+    double min_angle =
+      (i < 2) ? params_.front_steering_min_angle : params_.rear_steering_min_angle;
+    double max_angle =
+      (i < 2) ? params_.front_steering_max_angle : params_.rear_steering_max_angle;
+
+    auto in_range = [min_angle, max_angle](double a)
+    { return a >= min_angle && a <= max_angle; };
+
+    if (!in_range(wheel_command[i].steering_angle))
+    {
+      // Try 1: revert to original (un-optimized) command
+      if (in_range(original_command[i].steering_angle))
+      {
+        wheel_command[i] = original_command[i];
+      }
+      else
+      {
+        // Try 2: flip (angle + π, reverse velocity).
+        //   The flip is physically equivalent (same wheel motion), so it is
+        //   always preferred over clamping which loses accuracy.
+        //   e.g. -95.7° → 84.3° with reversed velocity
+        double flipped =
+          angles::normalize_angle(wheel_command[i].steering_angle + M_PI);
+
+        if (in_range(flipped))
+        {
+          wheel_command[i].steering_angle = flipped;
+          wheel_command[i].drive_velocity = -wheel_command[i].drive_velocity;
+          wheel_command[i].drive_angular_velocity =
+            -wheel_command[i].drive_angular_velocity;
+        }
+        else
+        {
+          // Try 3: neither original nor flip is in range — just clamp
+          wheel_command[i].steering_angle =
+            std::clamp(wheel_command[i].steering_angle, min_angle, max_angle);
+        }
+      }
+    }
+  }
 
   std::vector<std::tuple<WheelCommand &, double, std::string>> wheel_data = {
     {wheel_command[0], params_.front_left_velocity_threshold / params_.wheel_radius,
@@ -427,7 +489,10 @@ controller_interface::return_type SwerveController::update_and_write_commands(
     }
   }
 
-  const double min_steering_error = M_PI / 6.0;  // 30 degrees
+  // Suppress wheel velocity until the steering is within tolerance of the
+  // target angle.  This prevents wheels from spinning while the steering
+  // is still transitioning to the commanded direction.
+  const double steering_tolerance = params_.steering_angle_tolerance;
   for (std::size_t i = 0; i < 4; i++)
   {
     double steering_error = std::abs(
@@ -435,17 +500,17 @@ controller_interface::return_type SwerveController::update_and_write_commands(
         current_steering_angles[i], wheel_command[i].steering_angle));
 
     double velocity_scale = 1.0;
-    if (steering_error > min_steering_error)
+    if (steering_tolerance > 0.0)
     {
-      if (steering_error >= 1.5608)  // ~89.5 degrees
+      if (steering_error > steering_tolerance)
       {
-        // cos(1.5608) = 0.01
-        velocity_scale = 0.01 / std::cos(min_steering_error);
+        // Steering has not reached the target yet — no wheel motion
+        velocity_scale = 0.0;
       }
       else
       {
-        // Scale velocity based on steering error using cosine function
-        velocity_scale = std::cos(steering_error) / std::cos(min_steering_error);
+        // Linear ramp: 0 at tolerance edge → 1 at zero error
+        velocity_scale = 1.0 - (steering_error / steering_tolerance);
       }
     }
 
@@ -511,7 +576,7 @@ controller_interface::return_type SwerveController::update_and_write_commands(
       constexpr double TARGET_CHANGE_THRESHOLD = 1e-4;  // ~0.006 deg
       if (std::abs(desired_angle - previous_steering_targets_[i]) > TARGET_CHANGE_THRESHOLD)
       {
-        double current_pos = axle_handles_[i]->get_feedback();
+        double current_pos = angles::normalize_angle(axle_handles_[i]->get_feedback());
         steering_profiles_[i].replan(current_pos, desired_angle, steer_max_vel, steer_max_acc);
         previous_steering_targets_[i] = desired_angle;
       }
@@ -648,10 +713,8 @@ void SwerveController::halt()
   {
     wheel_handles_[i]->set_velocity(0.0);
   }
-  for (std::size_t i = 0; i < axle_handles_.size(); ++i)
-  {
-    axle_handles_[i]->set_position(0.0);
-  }
+  // Hold current steering positions — do NOT jump to 0.0
+  // A blind set_position(0.0) causes unwanted rotation on deactivation.
 }
 
 bool SwerveController::on_set_chained_mode(bool /*chained_mode*/) { return true; }
